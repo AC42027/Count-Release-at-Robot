@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Variables de flujo de proceso — Turnos 8h (Mañana / Tarde / Noche)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root{
+      --bg:#f7f7fb; --card:#ffffff; --ink:#111; --muted:#677084;
+      --line:#e8e9ef; --chip:#eef1ff; --chip-border:#dfe4ff;
+      --good:#e8f7ee; --good-ink:#0f5b36; --bad:#fdeeee; --bad-ink:#7f1f1f;
+    }
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Helvetica,Arial,sans-serif;margin:24px;background:var(--bg);color:var(--ink)}
+    h1{margin:0 0 10px}
+    .muted{color:var(--muted)}
+    .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .badge{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--chip);border:1px solid var(--chip-border);font-size:12px}
+    .btn{border:1px solid var(--line);background:#fff;border-radius:10px;padding:6px 12px;cursor:pointer}
+    .btn.active{background:#eef2ff;border-color:#cfd7ff}
+    .btn-group{display:inline-flex;gap:6px}
+    .card{background:var(--card);border-radius:14px;padding:14px;box-shadow:0 6px 24px rgba(0,0,0,.06);border:1px solid var(--line)}
+    canvas{max-height:260px}
+
+    /* Tablas */
+    table{width:100%;border-collapse:collapse;table-layout:fixed}
+    th,td{padding:8px 10px;border-bottom:1px solid var(--line);font-size:13px;text-align:center;white-space:nowrap}
+    thead th{background:#f3f5fb;font-weight:700}
+    td:first-child, th:first-child{text-align:left}
+    tfoot td{background:#fafbff;font-weight:700}
+    .zebra tbody tr:nth-child(odd){background:#fbfbfe}
+
+    /* Grilla horizontal: 1 columna para horas + N robots */
+    .robots-grid{display:grid;gap:12px}
+    .ip-card{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
+    .ip-title{display:flex;gap:8px;align-items:baseline;padding:10px 12px;border-bottom:1px solid var(--line);background:#fafbff}
+
+    /* Columna Horas más angosta */
+    .hours-card{min-width:86px}
+    .hours-card th,.hours-card td{padding-left:10px;padding-right:10px}
+
+    /* Semáforo “Entrega” */
+    .good{background:var(--good);color:var(--good-ink);font-weight:600}
+    .bad{background:var(--bad);color:var(--bad-ink);font-weight:600}
+  </style>
+</head>
+<body>
+  <h1>Variables de flujo de proceso</h1>
+
+  <div class="row muted">
+    <div><strong>Turno:</strong> <span id="turno-label">—</span></div>
+    <div>Actualizado: <span id="updated">—</span></div>
+
+    <!-- selector de día -->
+    <div class="row">
+      <span>Vista:</span>
+      <span id="daylabel" class="badge">Hoy</span>
+      <div class="btn-group">
+        <button id="btn-today" class="btn active">Hoy</button>
+        <button id="btn-yesterday" class="btn">Ayer</button>
+      </div>
+    </div>
+
+    <!-- selector de turno 8h -->
+    <div class="row">
+      <span>Turnos 8 h:</span>
+      <div class="btn-group">
+        <button id="btn-manana" class="btn">Mañana</button>
+        <button id="btn-tarde" class="btn">Tarde</button>
+        <button id="btn-noche" class="btn">Noche</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TODAS JUNTAS (gráfico): conteo por tag acumulado, excluye “Entrega” -->
+  <div class="card" style="margin-top:12px">
+    <h3 style="margin:0 0 8px">Robots 160–164 — Conteo por tag (acumulado en turno, sin “Entrega”)</h3>
+    <div class="muted">Ventana: <span id="avg-window">—</span> · <strong>Total eventos:</strong> <span id="avg-total">0</span></div>
+    <canvas id="avg-chart"></canvas>
+  </div>
+
+  <!-- TABLAS EN HORIZONTAL: 1 columna de Hora + robots 160–164 -->
+  <div class="card">
+    <h3 style="margin:0 0 8px">Tablas por hora — Robots 160–164 (columnas = tags)</h3>
+    <div id="robots-grid" class="robots-grid"></div>
+  </div>
+
+  <!-- Comparativo por IP -->
+  <div class="card">
+    <h3 style="margin:0 0 8px">Comparativo por robot — Turno actual vs anterior</h3>
+    <div id="shiftwindow" class="muted">Turno actual: — | Turno anterior: —</div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin:6px 0 12px">
+      <div><strong>Total actual:</strong> <span id="tot_curr">0</span></div>
+      <div><strong>Total anterior:</strong> <span id="tot_prev">0</span></div>
+      <div><strong>Δ:</strong> <span id="tot_diff">0</span></div>
+    </div>
+    <canvas id="shift-chart"></canvas>
+  </div>
+
+  <script>
+    // ============== Turnos de 8 horas =================
+    const SHIFT_DEFS = [
+      {start:'07:00', label:'Mañana'},
+      {start:'15:00', label:'Tarde'},
+      {start:'23:00', label:'Noche'}
+    ];
+    const LABEL_BY_START = Object.fromEntries(SHIFT_DEFS.map(s=>[s.start,s.label]));
+    const SHIFT_LENGTH = 8;
+    let SHIFT_START = detectShiftStart(); // auto
+    let VIEW_DAY = 'today';
+
+    // IPs de robots (grilla)
+    const ROBOT_IPS = ["10.107.210.160","10.107.210.161","10.107.210.162","10.107.210.163","10.107.210.164"];
+
+    // Alias
+    const ALIAS_PRETTY = {
+      "Entrega exitosa": {short:"Entrega", long:"Entrega validada"},
+      "Pasa de largo zona de pick": {short:"Omite pick", long:"Omisión de estación de pick"},
+      "Robot vuelve con neumatico": {short:"Retorno", long:"Retorno con neumático"},
+      "Se queda en zona de pick y despues libera": {short:"Retiene/", long:"Retención en pick y liberación"}
+    };
+    const ALIAS_ORDER = [
+      "Entrega exitosa",
+      "Robot vuelve con neumatico",
+      "Pasa de largo zona de pick",
+      "Se queda en zona de pick y despues libera"
+    ];
+    const TH_OK = 40;
+    const prettyShort = a => (ALIAS_PRETTY[a]?.short)||a;
+    const prettyLong  = a => (ALIAS_PRETTY[a]?.long)||a;
+    const isEntrega   = a => a.normalize("NFD").replace(/\p{Diacritic}/gu,"").toLowerCase().includes("entrega");
+
+    function detectShiftStart(){
+      const h = new Date().getHours();
+      if (h >= 7 && h < 15) return '07:00';
+      if (h >= 15 && h < 23) return '15:00';
+      return '23:00';
+    }
+    function labelForStart(start){ return LABEL_BY_START[start] || '—'; }
+    function yesterdayISO(){ const d=new Date(); d.setDate(d.getDate()-1); return d.toISOString().slice(0,10); }
+    async function fetchJSON(url){ const r = await fetch(url, {cache:'no-store'}); return r.json(); }
+    function setUpdatedNow(){
+      const d=new Date();
+      const s=d.toLocaleString([], {year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+      document.getElementById('updated').textContent=s;
+    }
+
+    // ============== Gráfico global =================
+    let avgChart = null;
+    async function tickAvg(){
+      let url = `/avg_excluding?start=${encodeURIComponent(SHIFT_START)}&length=${SHIFT_LENGTH}&cumulative=1`;
+      if (VIEW_DAY === 'yesterday') url += `&ref=yesterday`;
+      const data = await fetchJSON(url);
+      document.getElementById('avg-window').textContent = `${data.start} → ${data.end}`;
+      const totalSum = (data.overall_sum !== undefined)
+        ? data.overall_sum
+        : Object.values(data.totals_per_ip || {}).reduce((a,b)=>a+(+b||0),0);
+      document.getElementById('avg-total').textContent = totalSum;
+
+      const labels = (data.hours || []).map(h => h.slice(11));
+      const perTag = data.per_tag_sum || {};
+      const datasets = Object.entries(perTag).map(([alias, series]) => ({
+        label: prettyLong(alias), data: series, tension: 0.3, fill: false
+      }));
+
+      const ctx = document.getElementById('avg-chart').getContext('2d');
+      const chartData = { labels, datasets };
+      const options = { responsive: true, plugins: { legend: { display: true } }, scales: { y: { beginAtZero: true } } };
+      if (avgChart){ avgChart.data = chartData; avgChart.options = options; avgChart.update(); }
+      else { avgChart = new Chart(ctx, { type: 'line', data: chartData, options }); }
+    }
+
+    // ============== Tablas por hora =================
+    function buildRobotsGrid(hourly){
+      const grid = document.getElementById('robots-grid');
+      grid.innerHTML = '';
+
+      const map = {};
+      (hourly.plcs || []).forEach(p => map[p.ip] = p);
+      const plcs = ROBOT_IPS.filter(ip => map[ip]).map(ip => map[ip]);
+
+      grid.style.gridTemplateColumns = `86px repeat(${plcs.length}, minmax(260px,1fr))`;
+      const hours = (hourly.hours || []).map(h => h.slice(11));
+
+      // Columna izquierda (horas)
+      const hoursCard = document.createElement('div');
+      hoursCard.className = 'ip-card hours-card';
+      hoursCard.innerHTML = `
+        <div class="ip-title"><h4 style="margin:0">Hora</h4></div>
+        <table class="zebra">
+          <thead><tr><th>Hora</th></tr></thead>
+          <tbody>${hours.map(hh=>`<tr><td>${hh}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><td>Total turno</td></tr></tfoot>
+        </table>
+      `;
+      grid.appendChild(hoursCard);
+
+      // Un card por robot
+      plcs.forEach(plc => {
+        const aliasesRaw = Object.keys(plc.per_tag || {});
+        const aliases = aliasesRaw.sort((a,b)=>{
+          const ia = ALIAS_ORDER.indexOf(a), ib = ALIAS_ORDER.indexOf(b);
+          return (ia===-1?999:ia) - (ib===-1?999:ib);
+        });
+        const colTotals = aliases.map(a => (plc.per_tag[a]||[]).reduce((x,y)=>x+(+y||0),0));
+
+        const card = document.createElement('div');
+        card.className = 'ip-card';
+        card.innerHTML = `
+          <div class="ip-title">
+            <h4 style="margin:0">${plc.name}</h4>
+            <span class="badge">${plc.ip}</span>
+          </div>
+          <table class="zebra">
+            <thead>
+              <tr>
+                ${aliases.map(a => `<th title="${prettyLong(a)}">${prettyShort(a)}</th>`).join('')}
+                <th>Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${hours.map((_,i)=>{
+                const cells = aliases.map(a=>{
+                  const v = (plc.per_tag[a]||[])[i] ?? 0;
+                  const cls = isEntrega(a) ? (v < TH_OK ? 'bad' : 'good') : '';
+                  return `<td class="${cls}">${v}</td>`;
+                }).join('');
+                const rowTotal = aliases.reduce((s,a)=> s + ((plc.per_tag[a]||[])[i] ?? 0), 0);
+                return `<tr>${cells}<td><strong>${rowTotal}</strong></td></tr>`;
+              }).join('')}
+            </tbody>
+            <tfoot>
+              <tr>
+                ${colTotals.map((v,idx)=>{
+                  const a = aliases[idx];
+                  const cls = isEntrega(a) ? (v < TH_OK ? 'bad' : 'good') : '';
+                  return `<td class="${cls}">${v}</td>`;
+                }).join('')}
+                <td><strong>${(plc.total||[]).reduce((x,y)=>x+(+y||0),0)}</strong></td>
+              </tr>
+            </tfoot>
+          </table>
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    async function tickHourlyTables(){
+      let url = `/hourly_shift?start=${encodeURIComponent(SHIFT_START)}&length=${SHIFT_LENGTH}`;
+      if (VIEW_DAY === 'yesterday') url += `&day=${yesterdayISO()}`;
+      const data = await fetchJSON(url);
+      buildRobotsGrid(data);
+    }
+
+    // ============== Barras comparativas =================
+    let shiftChart = null;
+    function updateShiftUI(data){
+      const win = data.window;
+      const label = labelForStart(SHIFT_START);
+      document.getElementById('turno-label').textContent =
+        `${label} — ${win.current.start.replace('T',' ').slice(0,16)} → ${win.current.end.replace('T',' ').slice(0,16)}`;
+      document.getElementById('shiftwindow').textContent =
+        `Actual: ${win.current.start} → ${win.current.end} | Anterior: ${win.previous.start} → ${win.previous.end}`;
+      document.getElementById('tot_curr').textContent = data.current.total;
+      document.getElementById('tot_prev').textContent = data.previous.total;
+      const diff = data.current.total - data.previous.total;
+      document.getElementById('tot_diff').textContent = (diff>=0?'+':'') + diff;
+    }
+    function updateShiftChart(data){
+      const namesMap = data.ip_names || {};
+      const ips = Array.from(new Set([
+        ...Object.keys(data.current.per_ip || {}),
+        ...Object.keys(data.previous.per_ip || {})
+      ])).sort();
+      const labels = ips.map(ip => namesMap[ip] ? `${namesMap[ip]} (${ip})` : ip);
+      const current = ips.map(ip => (data.current.per_ip[ip] || 0));
+      const previous = ips.map(ip => (data.previous.per_ip[ip] || 0));
+
+      const ctx = document.getElementById('shift-chart').getContext('2d');
+      const dataBar = { labels, datasets: [
+        { label: 'Actual', data: current },
+        { label: 'Anterior', data: previous }
+      ]};
+      const options = { responsive: true, plugins: { legend: { display: true } },
+        scales: { x: { ticks: { autoSkip:false,maxRotation:0 } }, y: { beginAtZero:true } } };
+      if (shiftChart){ shiftChart.data = dataBar; shiftChart.options = options; shiftChart.update(); }
+      else { shiftChart = new Chart(ctx, { type: 'bar', data: dataBar, options }); }
+    }
+    async function tickShift(){
+      let url = `/shift_summary?start=${encodeURIComponent(SHIFT_START)}&length=${SHIFT_LENGTH}`;
+      if (VIEW_DAY === 'yesterday') url += `&day=${yesterdayISO()}`;
+      const data = await fetchJSON(url);
+      updateShiftUI(data); updateShiftChart(data);
+    }
+
+    // ============== Toggle día & turno =================
+    function setViewDay(v){
+      VIEW_DAY = v;
+      document.getElementById('daylabel').textContent = (v==='yesterday') ? 'Ayer' : 'Hoy';
+      document.getElementById('btn-today').classList.toggle('active', v==='today');
+      document.getElementById('btn-yesterday').classList.toggle('active', v==='yesterday');
+      refreshAll();
+    }
+    function setShift(start){
+      SHIFT_START = start;
+      document.getElementById('btn-manana').classList.toggle('active', start==='07:00');
+      document.getElementById('btn-tarde').classList.toggle('active',  start==='15:00');
+      document.getElementById('btn-noche').classList.toggle('active',  start==='23:00');
+      refreshAll();
+    }
+    function refreshAll(){
+      setUpdatedNow();           // hora local del refresco
+      tickAvg();
+      tickHourlyTables();
+      tickShift();
+    }
+
+    // Botones
+    document.getElementById('btn-today').onclick = () => setViewDay('today');
+    document.getElementById('btn-yesterday').onclick = () => setViewDay('yesterday');
+    document.getElementById('btn-manana').onclick = () => setShift('07:00');
+    document.getElementById('btn-tarde').onclick = () => setShift('15:00');
+    document.getElementById('btn-noche').onclick = () => setShift('23:00');
+
+    // ============== Arranque & refrescos =================
+    setShift(SHIFT_START); // activa botón según hora
+    refreshAll();          // primera carga
+
+    // Refrescos (suaves)
+    setInterval(refreshAll, 90000); // 1.5 min
+  </script>
+</body>
+</html>
